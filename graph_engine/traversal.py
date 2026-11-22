@@ -8,10 +8,12 @@ import time
 from dataclasses import dataclass
 from typing import Iterable
 
+from graph_engine.flow import allocate_conserved_flow
 from graph_engine.models import (
     CASH_BREAK_CHANNELS,
     ConvergentOrigin,
     CycleDetection,
+    FlowAttributionSummary,
     InvestigationConfig,
     InvestigationMetrics,
     InvestigationResult,
@@ -158,13 +160,10 @@ def _detect_convergent_origins(
         if len(distinct_first_relays) < 2 and len(distinct_last_relays) < 2:
             continue
 
-        # Deduplicate flow amounts at origin exit and suspect entry to prevent
-        # double-counting any shared upstream or downstream edges.
-        unique_origin_edges = {p.edges[0].utr_id: p.edges[0] for p in group}
-        unique_terminal_edges = {p.edges[-1].utr_id: p.edges[-1] for p in group}
-        origin_sum = sum(e.amount_paise for e in unique_origin_edges.values())
-        terminal_sum = sum(e.amount_paise for e in unique_terminal_edges.values())
-        total_attributed_paise = min(origin_sum, terminal_sum)
+        # Allocate capacity-conserved flow across this origin's converging paths so shared
+        # upstream/downstream bottleneck edges are never double-counted.
+        group_flow = allocate_conserved_flow(group, anchor_amount_paise)
+        total_attributed_paise = group_flow.total_attributed_paise
 
         attribution_ratio = (
             total_attributed_paise / anchor_amount_paise
@@ -311,6 +310,7 @@ def investigate(
             cycles_detected=[],
             stopped_supernodes=sorted(stopped_supernodes_set),
             convergent_origins=[],
+            flow_summary=allocate_conserved_flow([], config.anchor_amount_paise),
             metrics=InvestigationMetrics(
                 elapsed_ms=elapsed_ms,
                 nodes_expanded=0,
@@ -600,6 +600,12 @@ def investigate(
         anchor_amount_paise=config.anchor_amount_paise,
     )
 
+    # Capacity-constrained conserved flow accounting across all ranked paths
+    flow_summary: FlowAttributionSummary = allocate_conserved_flow(
+        scored_paths,
+        config.anchor_amount_paise,
+    )
+
     cycles_list = sorted(
         cycles_by_key.values(),
         key=lambda c: (c.duration_ms, c.utr_ids),
@@ -614,6 +620,7 @@ def investigate(
         cycles_detected=cycles_list,
         stopped_supernodes=sorted(stopped_supernodes_set),
         convergent_origins=convergent_origins,
+        flow_summary=flow_summary,
         metrics=InvestigationMetrics(
             elapsed_ms=elapsed_ms,
             nodes_expanded=nodes_expanded,

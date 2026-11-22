@@ -289,9 +289,11 @@ def test_output_json_contract_and_opaque_provenance() -> None:
         "cycles_detected",
         "stopped_supernodes",
         "convergent_origins",
+        "flow_summary",
         "metrics",
     }
     assert isinstance(parsed["convergent_origins"], list)
+    assert isinstance(parsed["flow_summary"], dict)
     assert set(parsed["metrics"].keys()) == {
         "elapsed_ms",
         "nodes_expanded",
