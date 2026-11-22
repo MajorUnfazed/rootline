@@ -1,8 +1,14 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.cache_data/
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.db
+*.db-wal
+*.db-shm
+*.csv
 .venv/
 venv/
 dist/
