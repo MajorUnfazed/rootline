@@ -1,4 +1,4 @@
-"""Reverse Temporal Beam Search engine with structural anomaly guards."""
+"""Reverse Temporal Beam Search engine with structural anomaly guards and diamond attribution."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import heapq
 import math
 import time
 from dataclasses import dataclass
+from typing import Iterable
 
 from graph_engine.models import (
     CASH_BREAK_CHANNELS,
+    ConvergentOrigin,
     CycleDetection,
     InvestigationConfig,
     InvestigationMetrics,
@@ -21,14 +23,18 @@ from graph_engine.models import (
 )
 from graph_engine.repository import GraphRepository
 from graph_engine.scoring import (
-    compute_cold_edge_score,
     compute_path_confidence,
     detect_split_recombine,
+    evaluate_cold_edge,
     score_hop,
 )
 
 _EPSILON: float = 1e-6
 _COLD_CHAIN_EDGE_THRESHOLD: float = 0.85
+
+# Principled origin-likelihood discount for trails forcibly halted at commercial
+# supernodes (mega-merchants, payment gateways, bill aggregators): institutional hubs
+# carry materially lower mule-origin probability than completed cold interbank chains.
 _SUPERNODE_HALT_FACTOR: float = 0.65
 
 
@@ -57,7 +63,6 @@ def _extract_cycle(
     target_node = closing_edge.from_hash
 
     if target_node == state.current_node:
-        # Direct self-loop: A -> A
         return CycleDetection(
             cycle_nodes=(target_node, target_node),
             utr_ids=(closing_edge.utr_id,),
@@ -65,16 +70,12 @@ def _extract_cycle(
             closing_utr_id=closing_edge.utr_id,
         )
 
-    # Locate the earliest edge in the loop whose to_hash == target_node.
-    # edges_rev is ordered suspect-side (index 0) -> current_node-side (index -1).
     match_idx = -1
     for idx in range(len(state.edges_rev) - 1, -1, -1):
         if state.edges_rev[idx].to_hash == target_node:
             match_idx = idx
             break
 
-    # Chronological cycle order starts at closing_edge (target_node -> current_node)
-    # and walks forward along the previously discovered reverse edges back to target_node.
     cycle_utrs: list[str] = [closing_edge.utr_id]
     cycle_nodes: list[str] = [closing_edge.from_hash, closing_edge.to_hash]
     timestamps: list[int] = [closing_edge.timestamp_ms]
@@ -109,6 +110,112 @@ def _finalize_path_flags(edges_chrono: list[ScoredEdge], base_flags: frozenset[s
     return sorted(flags)
 
 
+def _detect_convergent_origins(
+    scored_paths: list[ScoredPath],
+    stopped_supernodes: set[str],
+    anchor_amount_paise: int,
+) -> tuple[list[ScoredPath], list[ConvergentOrigin]]:
+    """Aggregate scatter-gather diamond paths converging on the same upstream origin.
+
+    Identifies terminal origins reached by >= 2 distinct paths through >= 2 distinct
+    intermediate relay nodes and >= 2 distinct upstream UTRs, computes deduplicated
+    attributed volume and combined confidence, and tags contributing paths with
+    `"CONVERGENT_ORIGIN"`.
+    """
+    groups: dict[str, list[ScoredPath]] = {}
+    for path in scored_paths:
+        if len(path.edges) < 2:
+            continue
+        if "SUPERNODE_HALT" in path.flags:
+            continue
+        origin_hash = path.edges[0].from_hash
+        if origin_hash in stopped_supernodes:
+            continue
+        groups.setdefault(origin_hash, []).append(path)
+
+    convergent_origins: list[ConvergentOrigin] = []
+    convergent_path_ids: set[str] = set()
+
+    for origin_hash, group in groups.items():
+        if len(group) < 2:
+            continue
+
+        distinct_upstream_utrs = {p.edges[0].utr_id for p in group}
+        if len(distinct_upstream_utrs) < 2:
+            continue
+
+        # Internal relay nodes sit strictly between origin_hash and suspect_hash.
+        intermediaries = sorted(
+            {edge.to_hash for p in group for edge in p.edges[:-1]}
+        )
+        if len(intermediaries) < 2:
+            continue
+
+        # Ensure genuine branching across paths (distinct first-hop or last-hop relays)
+        # rather than parallel UTRs traversing the exact same single linear relay chain.
+        distinct_first_relays = {p.edges[0].to_hash for p in group}
+        distinct_last_relays = {p.edges[-1].from_hash for p in group}
+        if len(distinct_first_relays) < 2 and len(distinct_last_relays) < 2:
+            continue
+
+        # Deduplicate flow amounts at origin exit and suspect entry to prevent
+        # double-counting any shared upstream or downstream edges.
+        unique_origin_edges = {p.edges[0].utr_id: p.edges[0] for p in group}
+        unique_terminal_edges = {p.edges[-1].utr_id: p.edges[-1] for p in group}
+        origin_sum = sum(e.amount_paise for e in unique_origin_edges.values())
+        terminal_sum = sum(e.amount_paise for e in unique_terminal_edges.values())
+        total_attributed_paise = min(origin_sum, terminal_sum)
+
+        attribution_ratio = (
+            total_attributed_paise / anchor_amount_paise
+            if anchor_amount_paise > 0
+            else 0.0
+        )
+
+        mean_conf = sum(p.confidence for p in group) / len(group)
+        max_conf = max(p.confidence for p in group)
+        base_conf = 0.5 * max_conf + 0.5 * mean_conf
+        multiplicity = min(1.0, (len(intermediaries) - 1) / 3.0)
+        combined_confidence = min(
+            1.0,
+            base_conf + 0.08 * multiplicity * min(1.0, attribution_ratio),
+        )
+
+        path_ids = tuple(p.path_id for p in group)
+        convergent_path_ids.update(path_ids)
+        convergent_origins.append(
+            ConvergentOrigin(
+                origin_hash=origin_hash,
+                origin_bank_id=group[0].edges[0].origin_bank_id,
+                path_ids=path_ids,
+                distinct_intermediaries=tuple(intermediaries),
+                total_attributed_paise=total_attributed_paise,
+                attribution_ratio=attribution_ratio,
+                combined_confidence=combined_confidence,
+            )
+        )
+
+    if not convergent_origins:
+        return scored_paths, []
+
+    convergent_origins.sort(
+        key=lambda co: (-co.combined_confidence, -co.total_attributed_paise, co.origin_hash)
+    )
+
+    updated_paths = [
+        ScoredPath(
+            path_id=p.path_id,
+            confidence=p.confidence,
+            flags=sorted(set(p.flags) | {"CONVERGENT_ORIGIN"})
+            if p.path_id in convergent_path_ids
+            else p.flags,
+            edges=p.edges,
+        )
+        for p in scored_paths
+    ]
+    return updated_paths, convergent_origins
+
+
 def investigate(
     repo: GraphRepository,
     config: InvestigationConfig,
@@ -116,7 +223,8 @@ def investigate(
     """Execute Reverse Temporal Beam Search upstream from `config.suspect_hash`.
 
     Traces funds backward within temporal and clock-skew bounds, applies deterministic
-    multi-factor hop scoring, detects split-and-recombine smurfing clusters, halts at
+    multi-factor hop scoring (with adversarial warm-up volume-spike defense), detects
+    split-and-recombine smurfing clusters and scatter-gather diamond origins, halts at
     supernodes and cash breaks, and protects against round-tripping and clock-skew loops.
     """
     t_start = time.perf_counter()
@@ -124,11 +232,29 @@ def investigate(
     nodes_expanded = 0
     edges_scanned = 0
 
-    # Per-investigation caches avoid redundant repository roundtrips when multiple
-    # beam states inspect the same accounts or relationships.
+    # Opportunistic batch lookup detection preserves full GraphRepository Protocol compatibility.
+    batch_profiles_fn = getattr(repo, "get_node_profiles_batch", None)
+    if not callable(batch_profiles_fn):
+        batch_profiles_fn = None
+    batch_rels_fn = getattr(repo, "get_relationships_batch", None)
+    if not callable(batch_rels_fn):
+        batch_rels_fn = None
+
     profile_cache: dict[str, NodeProfile | None] = {}
     rel_cache: dict[tuple[str, str], RelationshipEdge | None] = {}
     incoming_cache: dict[tuple[str, int, int], list[TransactionEdge]] = {}
+
+    def _prefetch_profiles(account_hashes: Iterable[str]) -> None:
+        missing = list(dict.fromkeys(h for h in account_hashes if h not in profile_cache))
+        if not missing:
+            return
+        if batch_profiles_fn is not None and len(missing) > 1:
+            found: dict[str, NodeProfile] = batch_profiles_fn(missing)
+            for account_hash in missing:
+                profile_cache[account_hash] = found.get(account_hash)
+        else:
+            for account_hash in missing:
+                profile_cache[account_hash] = repo.get_node_profile(account_hash)
 
     def _get_profile(account_hash: str) -> NodeProfile | None:
         if account_hash not in profile_cache:
@@ -136,8 +262,22 @@ def investigate(
         return profile_cache[account_hash]
 
     def _is_supernode(account_hash: str) -> bool:
+        if not config.enable_supernode_cutoff:
+            return False
         profile = _get_profile(account_hash)
         return bool(profile is not None and profile.is_supernode)
+
+    def _prefetch_relationships(pairs: Iterable[tuple[str, str]]) -> None:
+        missing = list(dict.fromkeys(p for p in pairs if p not in rel_cache))
+        if not missing:
+            return
+        if batch_rels_fn is not None and len(missing) > 1:
+            found: dict[tuple[str, str], RelationshipEdge] = batch_rels_fn(missing)
+            for pair in missing:
+                rel_cache[pair] = found.get(pair)
+        else:
+            for from_h, to_h in missing:
+                rel_cache[(from_h, to_h)] = repo.get_relationship(from_h, to_h)
 
     def _get_relationship(from_hash: str, to_hash: str) -> RelationshipEdge | None:
         key = (from_hash, to_hash)
@@ -170,6 +310,7 @@ def investigate(
             paths=[],
             cycles_detected=[],
             stopped_supernodes=sorted(stopped_supernodes_set),
+            convergent_origins=[],
             metrics=InvestigationMetrics(
                 elapsed_ms=elapsed_ms,
                 nodes_expanded=0,
@@ -196,6 +337,10 @@ def investigate(
     for _level in range(config.max_depth):
         if not beam:
             break
+
+        # Batch prefetch node profiles for all active frontier states before checking supernodes.
+        if config.enable_supernode_cutoff and _level > 0:
+            _prefetch_profiles(state.current_node for state in beam)
 
         # Max-heap via negated confidence: (-confidence, tie_counter, state)
         next_level_heap: list[tuple[float, int, _BeamState]] = []
@@ -246,11 +391,23 @@ def investigate(
                     completed_states.append(state)
                 continue
 
-            # Precompute cold-edge familiarity scores in O(1) per candidate
+            # Batch prefetch relationship pairs and candidate node profiles to avoid N+1 queries.
+            _prefetch_relationships((edge.from_hash, edge.to_hash) for edge in candidates)
+            if config.enable_supernode_cutoff:
+                _prefetch_profiles(edge.from_hash for edge in candidates)
+
+            # Compute cold-edge familiarity + adversarial warm-up volume-spike defense
             cold_scores: dict[str, float] = {}
+            volume_anomalies: dict[str, bool] = {}
             for edge in candidates:
                 rel = _get_relationship(edge.from_hash, edge.to_hash)
-                cold_scores[edge.utr_id] = compute_cold_edge_score(rel, edge.timestamp_ms)
+                cold_s, is_anomaly = evaluate_cold_edge(
+                    rel,
+                    edge.timestamp_ms,
+                    edge.amount_paise,
+                )
+                cold_scores[edge.utr_id] = cold_s
+                volume_anomalies[edge.utr_id] = is_anomaly
 
             # Edge Case 3: Split & Recombine (Fan-In / Smurfing) detection
             split_boost_map = detect_split_recombine(
@@ -297,6 +454,8 @@ def investigate(
                 edge_flags = set(state.flags)
                 if is_split_leg:
                     edge_flags.add("SPLIT_RECOMBINE")
+                if volume_anomalies[edge.utr_id]:
+                    edge_flags.add("VOLUME_ANOMALY")
                 if edge.channel in CASH_BREAK_CHANNELS:
                     edge_flags.add("CASH_BREAK")
 
@@ -368,8 +527,7 @@ def investigate(
                 )
                 expanded_any = True
 
-            # If no candidate expanded or emitted a cycle (e.g., all candidates were stale cycles),
-            # emit the current partial path as completed.
+            # Emit partial path if all incoming edges were stale cycles outside alert window
             if not expanded_any and not emitted_cycle_branch and state.edges_rev:
                 completed_states.append(state)
 
@@ -381,6 +539,9 @@ def investigate(
         beam = next_beam
 
     # Emit states that reached max_depth (checking supernode status on terminal nodes)
+    if config.enable_supernode_cutoff and beam:
+        _prefetch_profiles(state.current_node for state in beam)
+
     for state in beam:
         if not state.edges_rev:
             continue
@@ -432,6 +593,13 @@ def investigate(
         )
     ]
 
+    # Scatter-gather diamond attribution across ranked completed paths
+    scored_paths, convergent_origins = _detect_convergent_origins(
+        scored_paths=scored_paths,
+        stopped_supernodes=stopped_supernodes_set,
+        anchor_amount_paise=config.anchor_amount_paise,
+    )
+
     cycles_list = sorted(
         cycles_by_key.values(),
         key=lambda c: (c.duration_ms, c.utr_ids),
@@ -445,6 +613,7 @@ def investigate(
         paths=scored_paths,
         cycles_detected=cycles_list,
         stopped_supernodes=sorted(stopped_supernodes_set),
+        convergent_origins=convergent_origins,
         metrics=InvestigationMetrics(
             elapsed_ms=elapsed_ms,
             nodes_expanded=nodes_expanded,

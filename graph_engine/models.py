@@ -82,6 +82,7 @@ class InvestigationConfig:
     cycle_alert_window_ms: int = 24 * 3600 * 1000
     split_recombine_window_ms: int = 2 * 3600 * 1000
     max_results: int = 25
+    enable_supernode_cutoff: bool = True
 
     def __post_init__(self) -> None:
         if not self.suspect_hash:
@@ -189,6 +190,30 @@ class CycleDetection:
 
 
 @dataclass(frozen=True, slots=True)
+class ConvergentOrigin:
+    """Consolidated scatter-gather diamond attribution across multiple converging paths."""
+
+    origin_hash: str
+    origin_bank_id: str
+    path_ids: tuple[str, ...]
+    distinct_intermediaries: tuple[str, ...]
+    total_attributed_paise: int
+    attribution_ratio: float
+    combined_confidence: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "origin_hash": self.origin_hash,
+            "origin_bank_id": self.origin_bank_id,
+            "path_ids": list(self.path_ids),
+            "distinct_intermediaries": list(self.distinct_intermediaries),
+            "total_attributed_paise": self.total_attributed_paise,
+            "attribution_ratio": round(self.attribution_ratio, 4),
+            "combined_confidence": round(self.combined_confidence, 4),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class InvestigationMetrics:
     """Execution telemetry for an investigation run."""
 
@@ -217,6 +242,7 @@ class InvestigationResult:
     metrics: InvestigationMetrics = field(
         default_factory=lambda: InvestigationMetrics(0.0, 0, 0)
     )
+    convergent_origins: list[ConvergentOrigin] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -226,5 +252,6 @@ class InvestigationResult:
             "paths": [path.to_dict() for path in self.paths],
             "cycles_detected": [cycle.to_dict() for cycle in self.cycles_detected],
             "stopped_supernodes": list(self.stopped_supernodes),
+            "convergent_origins": [co.to_dict() for co in self.convergent_origins],
             "metrics": self.metrics.to_dict(),
         }

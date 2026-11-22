@@ -7,6 +7,7 @@ from graph_engine.models import (
     CASH_BREAK_CHANNELS,
     VALID_CHANNELS,
     VALID_NODE_STATUSES,
+    ConvergentOrigin,
     CycleDetection,
     InvestigationConfig,
     InvestigationMetrics,
@@ -27,6 +28,7 @@ from graph_engine.scoring import (
     compute_path_confidence,
     compute_time_score,
     detect_split_recombine,
+    evaluate_cold_edge,
     score_hop,
 )
 from graph_engine.traversal import investigate
@@ -36,6 +38,7 @@ __all__ = [
     "VALID_CHANNELS",
     "VALID_NODE_STATUSES",
     "SCHEMA_SQL",
+    "ConvergentOrigin",
     "CycleDetection",
     "GraphRepository",
     "InvestigationConfig",
@@ -55,6 +58,7 @@ __all__ = [
     "compute_path_confidence",
     "compute_time_score",
     "detect_split_recombine",
+    "evaluate_cold_edge",
     "investigate",
     "naive_reverse_bfs",
     "score_hop",
