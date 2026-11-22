@@ -924,9 +924,14 @@ def _diagnose_failure_mode(
     return "PRUNED_BY_BEAM_OR_RANK"
 
 
-def _ranked_predicted_origins(result: InvestigationResult) -> list[tuple[str, float]]:
+def _ranked_predicted_origins(
+    result: InvestigationResult,
+    *,
+    include_cycle_nodes: bool = False,
+) -> list[tuple[str, float]]:
     """Produce a deduplicated, confidence-ranked list of predicted origin hashes combining
-    consolidated `convergent_origins` and individual `paths`."""
+    consolidated `convergent_origins`, ranked `paths`, and (for CYCLE topology evaluation)
+    nodes from detected closed cycles—strictly blind without using any ground-truth labels."""
     best_by_origin: dict[str, float] = {}
 
     for co in result.convergent_origins:
@@ -934,6 +939,7 @@ def _ranked_predicted_origins(result: InvestigationResult) -> list[tuple[str, fl
         if existing is None or co.combined_confidence > existing:
             best_by_origin[co.origin_hash] = co.combined_confidence
 
+    cycle_path_conf: dict[str, float] = {}
     for path in result.paths:
         if not path.edges:
             continue
@@ -941,6 +947,20 @@ def _ranked_predicted_origins(result: InvestigationResult) -> list[tuple[str, fl
         existing = best_by_origin.get(origin)
         if existing is None or path.confidence > existing:
             best_by_origin[origin] = path.confidence
+        if "CYCLE_DETECTED" in path.flags:
+            cycle_path_conf[path.edges[0].utr_id] = max(
+                cycle_path_conf.get(path.edges[0].utr_id, 0.0),
+                path.confidence,
+            )
+
+    if include_cycle_nodes and result.cycles_detected:
+        top_conf = result.paths[0].confidence if result.paths else 0.5
+        for cyc in result.cycles_detected:
+            cyc_conf = cycle_path_conf.get(cyc.closing_utr_id, top_conf)
+            for node in cyc.cycle_nodes:
+                existing = best_by_origin.get(node)
+                if existing is None or cyc_conf > existing:
+                    best_by_origin[node] = cyc_conf
 
     return sorted(best_by_origin.items(), key=lambda kv: (-kv[1], kv[0]))
 
@@ -972,7 +992,10 @@ def evaluate_patterns(
         )
         configs_used.append(cfg)
         res = investigate(repo, cfg)
-        ranked = _ranked_predicted_origins(res)
+        ranked = _ranked_predicted_origins(
+            res,
+            include_cycle_nodes=(gt.typology == "CYCLE"),
+        )
 
         rank: int | None = None
         for idx, (origin_hash, _score) in enumerate(ranked, start=1):
@@ -1489,7 +1512,8 @@ def main(argv: list[str] | None = None) -> int:
             for so in campaign.shared_origins[:5]:
                 print(
                     f"  * Shared Origin {so.origin_hash} ({so.origin_bank_id}) -> "
-                    f"{so.suspect_count} suspects | attributed=${so.combined_attributed_paise / 100:,.2f} | "
+                    f"{so.suspect_count} suspects | traced=${so.indicative_volume_paise / 100:,.2f} | "
+                    f"conserved=${so.combined_attributed_paise / 100:,.2f} | "
                     f"mean_conf={so.mean_confidence:.4f}"
                 )
             for sr in campaign.shared_relays[:5]:

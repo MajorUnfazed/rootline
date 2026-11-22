@@ -399,7 +399,8 @@ def format_ascii_report(result: ReportableResult) -> str:
     for so in result.shared_origins:
         lines.append(
             f"  * {so.origin_hash} ({so.origin_bank_id}) -> {so.suspect_count} suspects "
-            f"{list(so.suspect_hashes)} | attributed={_format_inr(so.combined_attributed_paise)} | "
+            f"{list(so.suspect_hashes)} | traced={_format_inr(so.indicative_volume_paise)} | "
+            f"conserved={_format_inr(so.combined_attributed_paise)} | "
             f"mean_conf={so.mean_confidence:.4f}"
         )
 

@@ -357,7 +357,49 @@ def test_investigate_campaign_shared_origin_and_relay() -> None:
     # Clean JSON serialization
     payload = json.loads(json.dumps(campaign.to_dict()))
     assert payload["shared_origins"][0]["origin_hash"] == "kingpin_origin"
+    assert payload["shared_origins"][0]["indicative_volume_paise"] == 12_000_000
     assert payload["shared_relays"][0]["relay_hash"] == "shared_mule"
+
+
+def test_campaign_indicative_volume_nonzero_when_p1_saturates_conserved_flow() -> None:
+    """A shared origin ranked #2 on two suspects still reports honest non-zero
+    indicative_volume_paise even when P1 saturates 100% of conserved anchor flow."""
+    repo = SQLiteGraphRepository(":memory:")
+    t = ANCHOR_TIME_MS
+
+    with repo:
+        # For suspect_h1 (anchor ₹50k):
+        # P1 is an unrelated exact ₹50k transfer 1 min ago (saturates 100% of conserved flow)
+        _add_cold_edge(repo, utr_id="UTR_P1_H1", from_hash="local_p1_a", to_hash="suspect_h1", amount_paise=5_000_000, timestamp_ms=t - 1 * MS_MIN)
+        # P2 is shared_mastermind -> relay_1 -> suspect_h1 (₹48k, 25 min ago -> ranks #2)
+        _add_cold_edge(repo, utr_id="UTR_SM_R1", from_hash="shared_mastermind", to_hash="relay_1", amount_paise=4_850_000, timestamp_ms=t - 30 * MS_MIN)
+        _add_cold_edge(repo, utr_id="UTR_R1_H1", from_hash="relay_1", to_hash="suspect_h1", amount_paise=4_800_000, timestamp_ms=t - 25 * MS_MIN)
+
+        # For suspect_h2 (anchor ₹60k):
+        # P1 is an unrelated exact ₹60k transfer 1 min ago (saturates 100% of conserved flow)
+        _add_cold_edge(repo, utr_id="UTR_P1_H2", from_hash="local_p1_b", to_hash="suspect_h2", amount_paise=6_000_000, timestamp_ms=t - 1 * MS_MIN)
+        # P2 is shared_mastermind -> relay_2 -> suspect_h2 (₹58k, 25 min ago -> ranks #2)
+        _add_cold_edge(repo, utr_id="UTR_SM_R2", from_hash="shared_mastermind", to_hash="relay_2", amount_paise=5_850_000, timestamp_ms=t - 30 * MS_MIN)
+        _add_cold_edge(repo, utr_id="UTR_R2_H2", from_hash="relay_2", to_hash="suspect_h2", amount_paise=5_800_000, timestamp_ms=t - 25 * MS_MIN)
+
+        campaign = investigate_campaign(
+            repo,
+            [
+                InvestigationConfig("suspect_h1", t, 5_000_000),
+                InvestigationConfig("suspect_h2", t, 6_000_000),
+            ],
+            min_shared_suspects=2,
+        )
+
+    assert len(campaign.shared_origins) == 1
+    so = campaign.shared_origins[0]
+    assert so.origin_hash == "shared_mastermind"
+    assert so.suspect_count == 2
+    assert so.combined_attributed_paise == 0
+    assert so.indicative_volume_paise == 4_800_000 + 5_800_000
+    assert so.to_dict()["indicative_volume_paise"] == 10_600_000
+    report = format_ascii_report(campaign)
+    assert "traced=₹106,000 | conserved=₹0" in report
 
 
 # ---------------------------------------------------------------------------

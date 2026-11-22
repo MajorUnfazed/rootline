@@ -5,12 +5,14 @@ from __future__ import annotations
 import time
 from typing import Sequence
 
+from graph_engine.flow import allocate_conserved_flow
 from graph_engine.models import (
     CampaignMetrics,
     CampaignResult,
     InvestigationConfig,
     InvestigationResult,
     ScoredEdge,
+    ScoredPath,
     SharedOrigin,
     SharedRelay,
     SuspectSummary,
@@ -88,6 +90,7 @@ def investigate_campaign(
     origin_confs: dict[str, list[float]] = {}
     origin_path_refs: dict[str, list[tuple[str, str]]] = {}
     origin_attributed_by_suspect: dict[str, dict[str, int]] = {}
+    origin_paths_by_suspect: dict[str, dict[str, list[ScoredPath]]] = {}
 
     # Relay index: relay_hash -> tracking structures
     relay_suspects: dict[str, set[str]] = {}
@@ -136,6 +139,9 @@ def investigate_campaign(
                 origin_attributed_by_suspect.setdefault(origin_hash, {})[suspect_hash] = (
                     flow_by_origin.get(origin_hash, 0)
                 )
+                origin_paths_by_suspect.setdefault(origin_hash, {}).setdefault(
+                    suspect_hash, []
+                ).append(path)
 
             # Intermediate relays sit strictly between origin and suspect
             if len(path.edges) >= 2:
@@ -161,6 +167,16 @@ def investigate_campaign(
         confs = origin_confs[origin_hash]
         mean_conf = sum(confs) / len(confs) if confs else 0.0
         combined_attr = sum(origin_attributed_by_suspect.get(origin_hash, {}).values())
+
+        # Indicative volume: sum across linked suspects of each suspect's conserved
+        # bottleneck flow originating from `origin_hash` (capped per suspect at
+        # anchor_amount_paise), so valid origins on P2..Pn remain visible even when P1
+        # saturates global conserved flow.
+        indicative_vol = 0
+        for s_hash, s_paths in origin_paths_by_suspect.get(origin_hash, {}).items():
+            s_anchor = per_suspect_results[s_hash].anchor_amount_paise
+            indicative_vol += allocate_conserved_flow(s_paths, s_anchor).total_attributed_paise
+
         shared_origins.append(
             SharedOrigin(
                 origin_hash=origin_hash,
@@ -168,6 +184,7 @@ def investigate_campaign(
                 suspect_hashes=tuple(sorted(suspects)),
                 suspect_count=len(suspects),
                 combined_attributed_paise=combined_attr,
+                indicative_volume_paise=indicative_vol,
                 mean_confidence=mean_conf,
                 path_refs=tuple(sorted(origin_path_refs[origin_hash])),
             )
@@ -176,7 +193,7 @@ def investigate_campaign(
     shared_origins.sort(
         key=lambda o: (
             -o.suspect_count,
-            -o.combined_attributed_paise,
+            -o.indicative_volume_paise,
             -o.mean_confidence,
             o.origin_hash,
         )

@@ -575,3 +575,164 @@ def test_minimal_four_method_protocol_fallback() -> None:
     assert len(res.paths) == 1
     assert [e.utr_id for e in res.paths[0].edges] == ["U1", "U2"]
     assert res.paths[0].confidence > 0.90
+
+
+def test_weak_hop_cutoff_stops_at_true_origin() -> None:
+    """Cold 2-hop chain Origin -> B -> H where Origin has an unrelated 40-day recurring
+    salary inflow stops cleanly at Origin at rank #1 without over-expanding to the employer."""
+    repo = SQLiteGraphRepository(":memory:")
+    t = ANCHOR_TIME_MS
+
+    with repo:
+        # Cold 2-hop laundering chain: origin_launderer -> mule_b -> suspect_h
+        _add_cold_edge(
+            repo,
+            utr_id="UTR_LAUND_1",
+            from_hash="origin_launderer",
+            to_hash="mule_b",
+            amount_paise=5_050_000,
+            timestamp_ms=t - 8 * MS_MIN,
+            channel="IMPS",
+            origin_bank_id="BANK_A",
+        )
+        _add_cold_edge(
+            repo,
+            utr_id="UTR_LAUND_2",
+            from_hash="mule_b",
+            to_hash="suspect_h",
+            amount_paise=5_000_000,
+            timestamp_ms=t - 2 * MS_MIN,
+            channel="IMPS",
+            origin_bank_id="BANK_B",
+        )
+        # Unrelated 40-day recurring salary into origin_launderer 36 hours prior (hop_score < 0.40)
+        _add_recurring_edge(
+            repo,
+            utr_id="UTR_OLD_SALARY",
+            from_hash="employer_corp",
+            to_hash="origin_launderer",
+            amount_paise=4_800_000,
+            timestamp_ms=t - 36 * MS_HOUR,
+            tx_count=10,
+            age_days=40,
+            channel="NEFT",
+            origin_bank_id="BANK_CORP",
+        )
+
+        res = investigate(
+            repo,
+            InvestigationConfig(
+                suspect_hash="suspect_h",
+                anchor_time_ms=t,
+                anchor_amount_paise=5_000_000,
+                max_depth=5,
+            ),
+        )
+
+    assert len(res.paths) == 1
+    top = res.paths[0]
+    assert [e.utr_id for e in top.edges] == ["UTR_LAUND_1", "UTR_LAUND_2"]
+    assert top.edges[0].from_hash == "origin_launderer"
+    assert top.confidence > 0.90
+    assert all(e.from_hash != "employer_corp" for p in res.paths for e in p.edges)
+
+
+def test_per_node_beam_diversity_prevents_chatty_starvation() -> None:
+    """One chatty intermediate account generating 30 branches cannot evict a separate
+    high-signal branch from the beam under max_states_per_node=5."""
+    repo = SQLiteGraphRepository(":memory:")
+    t = ANCHOR_TIME_MS
+
+    with repo:
+        # Branch 1 (chatty_b): slightly higher depth-1 score, fans out into 30 medium branches
+        _add_cold_edge(
+            repo,
+            utr_id="UTR_CHATTY_H",
+            from_hash="chatty_b",
+            to_hash="suspect_h",
+            amount_paise=10_000_000,
+            timestamp_ms=t - 1 * MS_MIN,
+        )
+        for i in range(30):
+            # Each chatty branch terminates at depth 2 with solid ~0.85 confidence
+            _add_cold_edge(
+                repo,
+                utr_id=f"UTR_CHATTY_UP_{i:02d}",
+                from_hash=f"chatty_src_{i:02d}",
+                to_hash="chatty_b",
+                amount_paise=9_500_000 - i * 10_000,
+                timestamp_ms=t - (5 + i) * MS_MIN,
+            )
+
+        # Branch 2 (clean_c -> deep_relay -> true_origin): slightly delayed hop at depth 2
+        # (so depth-2 score is slightly below the 30 chatty branches) followed by a tight hop.
+        _add_cold_edge(
+            repo,
+            utr_id="UTR_CLEAN_H",
+            from_hash="clean_c",
+            to_hash="suspect_h",
+            amount_paise=10_000_000,
+            timestamp_ms=t - 2 * MS_MIN,
+        )
+        _add_cold_edge(
+            repo,
+            utr_id="UTR_CLEAN_MID",
+            from_hash="deep_relay",
+            to_hash="clean_c",
+            amount_paise=9_900_000,
+            timestamp_ms=t - 90 * MS_MIN,  # 90m delay -> depth-2 conf below chatty_b's 30 branches
+        )
+        _add_cold_edge(
+            repo,
+            utr_id="UTR_TRUE_ORIGIN",
+            from_hash="true_origin",
+            to_hash="deep_relay",
+            amount_paise=9_950_000,
+            timestamp_ms=t - 92 * MS_MIN,
+        )
+
+        # With beam_width=10 and max_states_per_node=5, chatty_b can claim at most 5 slots
+        # at depth 2, preserving clean_c -> deep_relay so true_origin is still recovered!
+        res = investigate(
+            repo,
+            InvestigationConfig(
+                suspect_hash="suspect_h",
+                anchor_time_ms=t,
+                anchor_amount_paise=10_000_000,
+                max_depth=4,
+                beam_width=10,
+                max_states_per_node=5,
+            ),
+        )
+
+    recovered_chains = [[e.utr_id for e in p.edges] for p in res.paths]
+    assert ["UTR_TRUE_ORIGIN", "UTR_CLEAN_MID", "UTR_CLEAN_H"] in recovered_chains
+
+
+def test_pure_cycle_starting_at_suspect_emits_cycle_path() -> None:
+    """Pure cycle Origin -> B -> C -> Origin (where suspect_hash == Origin) records the cycle
+    in cycles_detected and emits the complete traced path with CYCLE_DETECTED."""
+    repo = SQLiteGraphRepository(":memory:")
+    t = ANCHOR_TIME_MS
+
+    with repo:
+        _add_cold_edge(repo, utr_id="UTR_PC_1", from_hash="origin_a", to_hash="node_b", amount_paise=4_000_000, timestamp_ms=t - 15 * MS_MIN)
+        _add_cold_edge(repo, utr_id="UTR_PC_2", from_hash="node_b", to_hash="node_c", amount_paise=3_980_000, timestamp_ms=t - 10 * MS_MIN)
+        _add_cold_edge(repo, utr_id="UTR_PC_3", from_hash="node_c", to_hash="origin_a", amount_paise=3_950_000, timestamp_ms=t - 2 * MS_MIN)
+
+        res = investigate(
+            repo,
+            InvestigationConfig(
+                suspect_hash="origin_a",
+                anchor_time_ms=t,
+                anchor_amount_paise=3_950_000,
+                max_depth=5,
+            ),
+        )
+
+    assert len(res.cycles_detected) == 1
+    assert res.cycles_detected[0].cycle_nodes == ("origin_a", "node_b", "node_c", "origin_a")
+    assert len(res.paths) == 1
+    assert "CYCLE_DETECTED" in res.paths[0].flags
+    assert res.paths[0].edges[0].from_hash == "origin_a"
+    assert [e.utr_id for e in res.paths[0].edges] == ["UTR_PC_1", "UTR_PC_2", "UTR_PC_3"]

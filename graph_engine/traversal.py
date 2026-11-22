@@ -39,6 +39,19 @@ _COLD_CHAIN_EDGE_THRESHOLD: float = 0.85
 # carry materially lower mule-origin probability than completed cold interbank chains.
 _SUPERNODE_HALT_FACTOR: float = 0.65
 
+# Prefix emission threshold: if the strongest upstream continuation into a non-root node
+# breaks taint (not a cold amount-preserving transfer) and drops sharply below the path's
+# mean hop score so far, also emit the prefix ending at `current_node` so true laundering
+# origins aren't overwritten by unrelated historical inflows.
+_PREFIX_DROP_RATIO: float = 0.65
+_TAINT_COLD_THRESHOLD: float = 0.70
+_TAINT_AMOUNT_THRESHOLD: float = 0.75
+
+# Exact-amount commingled alternative threshold: when a non-root node has strong
+# continuations AND a weak exact-amount alternative (e.g., recurring salary of identical
+# size), emit it as a terminal non-expanded path for analyst contrast without walking past it.
+_COMMINGLED_AMOUNT_THRESHOLD: float = 0.90
+
 
 @dataclass(slots=True)
 class _BeamState:
@@ -342,8 +355,8 @@ def investigate(
         if config.enable_supernode_cutoff and _level > 0:
             _prefetch_profiles(state.current_node for state in beam)
 
-        # Max-heap via negated confidence: (-confidence, tie_counter, state)
-        next_level_heap: list[tuple[float, int, _BeamState]] = []
+        # Max-heap via negated confidence: (-confidence, tie_counter, parent_node, state)
+        next_level_heap: list[tuple[float, int, str, _BeamState]] = []
 
         for state in beam:
             # Edge Case 1: Supernode Cutoff — check BEFORE querying incoming edges.
@@ -419,8 +432,19 @@ def investigate(
                 clock_skew_buffer_ms=config.clock_skew_buffer_ms,
             )
 
-            expanded_any = False
-            emitted_cycle_branch = False
+            # Pre-score all candidates so non-root weak-hop cutoff & prefix emission can decide
+            # cleanly before queuing continuations.
+            scored_candidates: list[
+                tuple[
+                    TransactionEdge,
+                    bool,
+                    float,
+                    ScoredEdge,
+                    set[str],
+                    float,
+                    float,
+                ]
+            ] = []
 
             for edge in candidates:
                 is_split_leg = edge.utr_id in split_boost_map
@@ -459,10 +483,74 @@ def investigate(
                 if edge.channel in CASH_BREAK_CHANNELS:
                     edge_flags.add("CASH_BREAK")
 
+                scored_candidates.append(
+                    (
+                        edge,
+                        is_split_leg,
+                        hop_score,
+                        scored_edge,
+                        edge_flags,
+                        new_log_sum,
+                        new_confidence,
+                    )
+                )
+
+            # Determine strong continuations for non-root states (depth >= 1).
+            # Root expansion (depth == 0) remains permissive so low-confidence direct
+            # inflows (e.g., recurring friends or supernode refunds) are still surfaced.
+            has_strong_continuation = False
+            has_taint_continuation = False
+            best_strong_hop_score = 0.0
+            if state.depth >= 1:
+                for (
+                    edge,
+                    is_split_leg,
+                    hop_score,
+                    scored_edge,
+                    _edge_flags,
+                    _new_log_sum,
+                    _new_confidence,
+                ) in scored_candidates:
+                    if edge.from_hash in state.path_nodes:
+                        continue
+                    if is_split_leg or hop_score >= config.min_expand_hop_score:
+                        has_strong_continuation = True
+                        if hop_score > best_strong_hop_score:
+                            best_strong_hop_score = hop_score
+                        if is_split_leg or (
+                            scored_edge.score_breakdown.cold_edge >= _TAINT_COLD_THRESHOLD
+                            and scored_edge.score_breakdown.amount >= _TAINT_AMOUNT_THRESHOLD
+                        ):
+                            has_taint_continuation = True
+
+                # If strong continuations exist, emit the prefix ending at `current_node`
+                # only when no cold, amount-preserving continuation exists AND the best
+                # incoming hop drops sharply below the chain's mean hop score (taint break).
+                # Cold matching-amount sleeper hops preserve taint and should not be beaten
+                # by their own shorter prefix.
+                if has_strong_continuation and not has_taint_continuation:
+                    current_mean_hop = math.exp(state.log_hop_sum / state.depth)
+                    if best_strong_hop_score < _PREFIX_DROP_RATIO * current_mean_hop:
+                        completed_states.append(state)
+
+            expanded_any = False
+            emitted_cycle_branch = False
+            new_depth = state.depth + 1
+
+            for (
+                edge,
+                is_split_leg,
+                hop_score,
+                scored_edge,
+                edge_flags,
+                new_log_sum,
+                new_confidence,
+            ) in scored_candidates:
                 new_edges_rev = state.edges_rev + (scored_edge,)
                 new_visited_utrs = state.visited_utrs | {edge.utr_id}
 
                 # Edge Case 2: Cycle & Clock-Skew Loop Protection
+                # Always evaluated before weak-hop cutoff so short-window cycles are preserved.
                 if edge.from_hash in state.path_nodes:
                     cycle = _extract_cycle(state, edge)
                     if cycle.duration_ms <= config.cycle_alert_window_ms:
@@ -486,6 +574,37 @@ def investigate(
                         )
                         emitted_cycle_branch = True
                     # Never expand a node already on this path
+                    continue
+
+                # Principled Weak-Hop Cutoff on non-root states (depth >= 1):
+                # Do not continue expanding through unrelated weak inflows (< min_expand_hop_score).
+                is_weak_hop = (
+                    state.depth >= 1
+                    and not is_split_leg
+                    and hop_score < config.min_expand_hop_score
+                )
+                if is_weak_hop:
+                    # When a commingled middleman has BOTH a strong continuation AND an
+                    # exact-amount weak alternative (e.g., recurring salary matching outflow),
+                    # emit the weak alternative as a terminal (non-expanded) contrast path.
+                    if (
+                        has_strong_continuation
+                        and scored_edge.score_breakdown.amount >= _COMMINGLED_AMOUNT_THRESHOLD
+                    ):
+                        completed_states.append(
+                            _BeamState(
+                                current_node=edge.from_hash,
+                                last_tx_time_ms=edge.timestamp_ms,
+                                target_amount_paise=edge.amount_paise,
+                                depth=new_depth,
+                                edges_rev=new_edges_rev,
+                                visited_utrs=new_visited_utrs,
+                                path_nodes=state.path_nodes | {edge.from_hash},
+                                flags=frozenset(edge_flags),
+                                log_hop_sum=new_log_sum,
+                                confidence=new_confidence,
+                            )
+                        )
                     continue
 
                 # Edge Case 4: Cash Break Endpoints — terminate digital trail here
@@ -523,19 +642,50 @@ def investigate(
                 heap_tie_counter += 1
                 heapq.heappush(
                     next_level_heap,
-                    (-new_confidence, heap_tie_counter, next_state),
+                    (-new_confidence, heap_tie_counter, state.current_node, next_state),
                 )
                 expanded_any = True
 
-            # Emit partial path if all incoming edges were stale cycles outside alert window
+            # If no strong continuation expanded (e.g., all incoming edges were weak noise
+            # or stale cycles outside alert window), stop here and emit the current chain.
             if not expanded_any and not emitted_cycle_branch and state.edges_rev:
                 completed_states.append(state)
 
-        # Beam pruning: keep only top `beam_width` highest-scoring states for next hop level
+        # Beam pruning with per-node & per-parent diversity cap so one chatty intermediate
+        # account cannot monopolize the beam and starve other branches.
         next_beam: list[_BeamState] = []
+        overflow: list[_BeamState] = []
+        per_current_node_count: dict[str, int] = {}
+        per_parent_node_count: dict[str, int] = {}
+
         while next_level_heap and len(next_beam) < config.beam_width:
-            _, _, best_state = heapq.heappop(next_level_heap)
-            next_beam.append(best_state)
+            _, _, parent_node, candidate_state = heapq.heappop(next_level_heap)
+            cur_node = candidate_state.current_node
+            cur_cnt = per_current_node_count.get(cur_node, 0)
+            par_cnt = per_parent_node_count.get(parent_node, 0)
+
+            if (
+                cur_cnt < config.max_states_per_node
+                and par_cnt < config.max_states_per_node
+            ):
+                next_beam.append(candidate_state)
+                per_current_node_count[cur_node] = cur_cnt + 1
+                per_parent_node_count[parent_node] = par_cnt + 1
+            elif len(overflow) < config.beam_width * 2:
+                overflow.append(candidate_state)
+
+        # Backfill remaining beam slots from parent-capped overflow only when distinct
+        # branches < beam_width (still honoring per-current-node diversity cap first).
+        if len(next_beam) < config.beam_width and overflow:
+            for candidate_state in overflow:
+                if len(next_beam) >= config.beam_width:
+                    break
+                cur_node = candidate_state.current_node
+                cur_cnt = per_current_node_count.get(cur_node, 0)
+                if cur_cnt < config.max_states_per_node:
+                    next_beam.append(candidate_state)
+                    per_current_node_count[cur_node] = cur_cnt + 1
+
         beam = next_beam
 
     # Emit states that reached max_depth (checking supernode status on terminal nodes)

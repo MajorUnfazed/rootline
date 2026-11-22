@@ -83,6 +83,8 @@ class InvestigationConfig:
     split_recombine_window_ms: int = 2 * 3600 * 1000
     max_results: int = 25
     enable_supernode_cutoff: bool = True
+    min_expand_hop_score: float = 0.40
+    max_states_per_node: int = 5
 
     def __post_init__(self) -> None:
         if not self.suspect_hash:
@@ -105,6 +107,10 @@ class InvestigationConfig:
             raise ValueError("split_recombine_window_ms must be non-negative")
         if self.max_results < 1:
             raise ValueError("max_results must be at least 1")
+        if not (0.0 <= self.min_expand_hop_score <= 1.0):
+            raise ValueError("min_expand_hop_score must be within [0.0, 1.0]")
+        if self.max_states_per_node < 1:
+            raise ValueError("max_states_per_node must be at least 1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,6 +424,7 @@ class SharedOrigin:
     combined_attributed_paise: int
     mean_confidence: float
     path_refs: tuple[tuple[str, str], ...]
+    indicative_volume_paise: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -426,6 +433,7 @@ class SharedOrigin:
             "suspect_hashes": list(self.suspect_hashes),
             "suspect_count": self.suspect_count,
             "combined_attributed_paise": self.combined_attributed_paise,
+            "indicative_volume_paise": self.indicative_volume_paise,
             "mean_confidence": round(self.mean_confidence, 4),
             "path_refs": [{"suspect_hash": s, "path_id": pid} for s, pid in self.path_refs],
         }
