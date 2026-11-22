@@ -1,8 +1,19 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+<<<<<<< HEAD
 *.sqlite
 *.db
+=======
+.cache_data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.csv
+>>>>>>> 05caeb25bb01e45878934766c8d385cd05bf1ca9
 .venv/
 venv/
 dist/

@@ -122,12 +122,15 @@ class SQLiteGraphRepository:
         "WHERE account_hash = ?"
     )
 
+    _BATCH_MAX_PARAMS = 400
+
     def __init__(
         self,
         db_path: str | Path = ":memory:",
         *,
         connection: sqlite3.Connection | None = None,
         init_schema: bool = True,
+        check_same_thread: bool = True,
     ) -> None:
         self._owns_connection = connection is None
         if connection is not None:
@@ -135,7 +138,10 @@ class SQLiteGraphRepository:
             self._db_path = ":external:"
         else:
             self._db_path = str(db_path)
-            self._conn = sqlite3.connect(self._db_path)
+            self._conn = sqlite3.connect(
+                self._db_path,
+                check_same_thread=check_same_thread,
+            )
             self._configure_connection()
 
         if init_schema:
@@ -416,3 +422,101 @@ class SQLiteGraphRepository:
             is_supernode=bool(row[4]),
             status=row[5],
         )
+
+    # ------------------------------------------------------------------
+    # Additive batch lookup helpers (used opportunistically by traversal)
+    # ------------------------------------------------------------------
+
+    def get_node_profiles_batch(
+        self,
+        account_hashes: Iterable[str],
+    ) -> dict[str, NodeProfile]:
+        """Fetch node profiles for multiple account hashes in chunked IN queries
+        (<= 400 parameters per query)."""
+        unique_hashes = list(dict.fromkeys(account_hashes))
+        if not unique_hashes:
+            return {}
+
+        result: dict[str, NodeProfile] = {}
+        chunk_size = self._BATCH_MAX_PARAMS
+        for offset in range(0, len(unique_hashes), chunk_size):
+            chunk = unique_hashes[offset : offset + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                "SELECT account_hash, bank_id, in_degree_7d, out_degree_7d, is_supernode, status "
+                f"FROM node_profiles WHERE account_hash IN ({placeholders})"
+            )
+            for row in self._conn.execute(sql, chunk).fetchall():
+                result[row[0]] = NodeProfile(
+                    account_hash=row[0],
+                    bank_id=row[1],
+                    in_degree_7d=row[2],
+                    out_degree_7d=row[3],
+                    is_supernode=bool(row[4]),
+                    status=row[5],
+                )
+        return result
+
+    def get_relationships_batch(
+        self,
+        pairs: Iterable[tuple[str, str]],
+    ) -> dict[tuple[str, str], RelationshipEdge]:
+        """Fetch aggregated relationships for multiple (from_hash, to_hash) pairs in
+        chunked indexed lookups (<= 400 parameters per query)."""
+        unique_pairs = list(dict.fromkeys(pairs))
+        if not unique_pairs:
+            return {}
+
+        result: dict[tuple[str, str], RelationshipEdge] = {}
+        # Each pair binds 2 parameters -> cap at 200 pairs (400 params) per query.
+        pair_chunk_size = self._BATCH_MAX_PARAMS // 2
+        for offset in range(0, len(unique_pairs), pair_chunk_size):
+            chunk = unique_pairs[offset : offset + pair_chunk_size]
+            if len(chunk) == 1:
+                from_h, to_h = chunk[0]
+                rel = self.get_relationship(from_h, to_h)
+                if rel is not None:
+                    result[(from_h, to_h)] = rel
+                continue
+
+            # Grouping by common to_hash (the dominant case in reverse traversal) lets
+            # SQLite use the PRIMARY KEY / single IN predicate directly, while arbitrary
+            # multi-destination pair sets use row-value IN (VALUES ...).
+            by_to: dict[str, list[str]] = {}
+            for from_h, to_h in chunk:
+                by_to.setdefault(to_h, []).append(from_h)
+
+            if len(by_to) == 1:
+                to_h, from_list = next(iter(by_to.items()))
+                placeholders = ",".join("?" for _ in from_list)
+                sql = (
+                    "SELECT from_hash, to_hash, tx_count, first_seen_ms, last_seen_ms, total_volume_paise "
+                    "FROM relationship_edges "
+                    f"WHERE to_hash = ? AND from_hash IN ({placeholders})"
+                )
+                params: list[str] = [to_h, *from_list]
+                rows = self._conn.execute(sql, params).fetchall()
+            else:
+                values_clause = ",".join("(?, ?)" for _ in chunk)
+                sql = (
+                    "SELECT from_hash, to_hash, tx_count, first_seen_ms, last_seen_ms, total_volume_paise "
+                    "FROM relationship_edges "
+                    f"WHERE (from_hash, to_hash) IN (VALUES {values_clause})"
+                )
+                flat_params: list[str] = []
+                for from_h, to_h in chunk:
+                    flat_params.append(from_h)
+                    flat_params.append(to_h)
+                rows = self._conn.execute(sql, flat_params).fetchall()
+
+            for row in rows:
+                rel = RelationshipEdge(
+                    from_hash=row[0],
+                    to_hash=row[1],
+                    tx_count=row[2],
+                    first_seen_ms=row[3],
+                    last_seen_ms=row[4],
+                    total_volume_paise=row[5],
+                )
+                result[(rel.from_hash, rel.to_hash)] = rel
+        return result

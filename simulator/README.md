@@ -4,10 +4,6 @@ Member 1's deliverable: private bank ledger storage, the Clearing Switch ingesti
 pipeline, the injectable privacy protocol, and a deterministic demo/benchmark
 seeder for the Headwater privacy-blind interbank fraud investigation system.
 
-The simulator writes directly into Member 2's frozen `SQLiteGraphRepository`
-using its exact dataclasses and write helpers. Nothing in `graph_engine/` is
-modified.
-
 ## Layout
 
 ```text
