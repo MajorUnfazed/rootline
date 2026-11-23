@@ -1,21 +1,13 @@
-__pycache__/
-*.py[cod]
-.pytest_cache/
-<<<<<<< HEAD
-*.sqlite
-*.db
-=======
 .cache_data/
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
 *.csv
->>>>>>> 05caeb25bb01e45878934766c8d385cd05bf1ca9
+__pycache__/
+*.py[cod]
+.pytest_cache/
 .venv/
 venv/
-dist/
-build/
-*.egg-info/
+.env
