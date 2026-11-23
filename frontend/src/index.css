@@ -1,0 +1,57 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  :root {
+    --hw-sidebar: #0f1422;
+    --hw-canvas: #f8fafc;
+    --hw-surface: #ffffff;
+    --hw-border: #e2e8f0;
+    --hw-indigo: #5b4fe9;
+    --hw-indigo-hover: #4f46e5;
+    --hw-text: #0f172a;
+    --hw-muted: #64748b;
+  }
+
+  body {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: var(--hw-canvas);
+    color: var(--hw-text);
+    margin: 0;
+  }
+
+  .font-mono-tabular {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* React Flow polish matching Headwater Enterprise canvas */
+.react-flow__attribution {
+  display: none !important;
+}
+
+.react-flow__edge-textbg {
+  rx: 4;
+  ry: 4;
+}
+
+/* Clean print layout for Audit PDF export */
+@media print {
+  aside,
+  .no-print {
+    display: none !important;
+  }
+  main {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+}

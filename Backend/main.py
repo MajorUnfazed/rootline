@@ -30,6 +30,7 @@ from Backend.crypto_vault import (
     HeadwaterProvenanceCrypto,
     ProvenanceTamperError,
 )
+from Backend.workbench import WorkbenchStore, create_workbench_router
 from graph_engine.campaign import investigate_campaign
 from graph_engine.export import to_mermaid
 from graph_engine.forward import trace_between, trace_forward
@@ -328,6 +329,14 @@ def _bootstrap_runtime(
     else:
         scenarios_dict = _load_scenarios_metadata(conn)
 
+    approvals_registry = ApprovalRegistry()
+    workbench_store = WorkbenchStore(
+        connection=conn,
+        lock=lock,
+        scenarios=scenarios_dict,
+        approvals=approvals_registry,
+    )
+
     application.state.db_path = db_path
     application.state.conn = conn
     application.state.db_lock = lock
@@ -337,7 +346,9 @@ def _bootstrap_runtime(
     application.state.audit_log = audit_log
     application.state.branch_store = branch_store
     application.state.crypto = crypto
-    application.state.approvals = ApprovalRegistry()
+    application.state.approvals = approvals_registry
+    application.state.workbench = workbench_store
+    application.state.trace_latencies_ms = []
     application.state.manifest = manifest
     application.state.scenarios = scenarios_dict
 
@@ -528,6 +539,11 @@ def create_app(
             path_dict["path_velocity"] = compute_path_velocity(path_dict)
         payload["hidden_siblings"] = siblings
         payload["mermaid_diagram"] = to_mermaid(raw_result)
+        elapsed_ms = float(payload.get("metrics", {}).get("elapsed_ms", 0.0))
+        if elapsed_ms > 0:
+            st.trace_latencies_ms.append(elapsed_ms)
+            if len(st.trace_latencies_ms) > 200:
+                del st.trace_latencies_ms[:-200]
         return payload
 
     @application.post("/api/v1/trace/forward")
@@ -721,6 +737,8 @@ def create_app(
     def get_hot_branches(request: Request):
         branches = request.app.state.branch_store.compute_hot_branches()
         return {"count": len(branches), "branches": branches}
+
+    application.include_router(create_workbench_router())
 
     return application
 
