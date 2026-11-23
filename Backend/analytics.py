@@ -1,197 +1,289 @@
-"""
-Day 5 Deliverable: Sibling Accomplice (K) & Hot Branch Analytics (Member 3)
-Analyzes Member 2's `InvestigationResult` paths + `GraphRepository` node profiles.
-"""
-
 from __future__ import annotations
 
-from collections import defaultdict
+import sqlite3
+import threading
+import time
 from typing import Any
 
-from graph_engine.models import InvestigationResult, ScoredPath
-from graph_engine.repository import GraphRepository
+from graph_engine import scoring as ge_scoring
+from graph_engine.models import InvestigationResult, RelationshipEdge
+from graph_engine.repository import SQLiteGraphRepository
+
+DEFAULT_SIBLING_WINDOW_MS = 30 * 60 * 1000  # 30 minutes
+
+UNMASKED_BRANCH_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS unmasked_provenance_cache (
+    utr_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    origin_bank_id TEXT NOT NULL,
+    home_branch_code TEXT NOT NULL,
+    branch_district TEXT NOT NULL,
+    initiation_point_id TEXT NOT NULL,
+    initiation_district TEXT NOT NULL,
+    account_age_days INTEGER NOT NULL,
+    amount_paise INTEGER NOT NULL,
+    unmasked_at_ms INTEGER NOT NULL
+);
+"""
 
 
-def detect_sibling_accomplices(
+def _compute_cold_edge_score(rel: RelationshipEdge | None) -> float:
+    """Compute cold-edge score via graph_engine.scoring with safe fallback."""
+    scorer = getattr(ge_scoring, "score_cold_edge", None)
+    if callable(scorer):
+        try:
+            return float(scorer(rel))
+        except TypeError:
+            pass
+    if rel is None or rel.tx_count <= 1:
+        return 1.0
+    if rel.tx_count == 2:
+        return 0.5
+    return 0.0
+
+
+def find_hidden_siblings(
+    repo: SQLiteGraphRepository,
     result: InvestigationResult,
-    k_threshold: int = 2,
+    window_ms: int = DEFAULT_SIBLING_WINDOW_MS,
 ) -> list[dict[str, Any]]:
-    """
-    Finds accounts (excluding the suspect itself) that appear across >= `k_threshold`
-    distinct traced paths or share >= `k_threshold` common upstream funding hubs.
-    """
-    suspect = result.suspect_hash
-    node_paths: dict[str, set[str]] = defaultdict(set)
-    node_hubs: dict[str, set[str]] = defaultdict(set)
-    node_volume_paise: dict[str, int] = defaultdict(int)
+    """Discover co-conspirator payouts (e.g. K1) branching off intermediate mule relays."""
+    path_nodes: set[str] = {result.suspect_hash}
+    relay_timestamps: dict[str, list[int]] = {}
 
     for path in result.paths:
-        for edge in path.edges:
-            # Track intermediate/upstream accounts involved in the traced paths
-            for account, hub in ((edge.from_hash, edge.to_hash), (edge.to_hash, edge.from_hash)):
-                if account == suspect:
-                    continue
-                node_paths[account].add(path.path_id)
-                node_hubs[account].add(hub)
-                node_volume_paise[account] += edge.amount_paise
+        for idx, edge in enumerate(path.edges):
+            path_nodes.add(edge.from_hash)
+            path_nodes.add(edge.to_hash)
+            if edge.to_hash != result.suspect_hash:
+                relay_timestamps.setdefault(edge.to_hash, []).append(edge.timestamp_ms)
+            if idx > 0 and edge.from_hash != result.suspect_hash:
+                relay_timestamps.setdefault(edge.from_hash, []).append(edge.timestamp_ms)
 
-    accomplices: list[dict[str, Any]] = []
-    for account_hash, paths_seen in node_paths.items():
-        shared_hubs_k = max(len(paths_seen), len(node_hubs[account_hash]))
-        if shared_hubs_k >= k_threshold:
-            accomplices.append(
-                {
-                    "account_hash": account_hash,
-                    "shared_hubs_k": shared_hubs_k,
-                    "path_ids": sorted(paths_seen),
-                    "total_traced_volume_paise": node_volume_paise[account_hash],
-                }
-            )
+    seen_leads: set[tuple[str, str, str]] = set()
+    leads: list[dict[str, Any]] = []
 
-    # Rank highest accomplice overlap (K) first
-    accomplices.sort(key=lambda x: (-x["shared_hubs_k"], -x["total_traced_volume_paise"]))
-    return accomplices
-
-
-def analyze_hot_branches(
-    result: InvestigationResult,
-    repo: GraphRepository | None = None,
-    hot_velocity_paise_per_min: float = 500_000.0,  # Rs 5,000/min default threshold
-) -> list[dict[str, Any]]:
-    """
-    Evaluates every `ScoredPath` in `InvestigationResult` for:
-    1. Transfer velocity (amount moved per minute across hops)
-    2. Presence of WATCHLIST / FLAGGED_MULE nodes from `repo.get_node_profile`
-    3. Combined `heat_score` and boolean `is_hot_branch` flag
-    """
-    enriched_paths: list[dict[str, Any]] = []
-
-    for path in result.paths:
-        base_dict = path.to_dict()
-
-        if not path.edges:
-            base_dict.update(
-                {
-                    "is_hot_branch": False,
-                    "heat_score": 0.0,
-                    "velocity_paise_per_min": 0.0,
-                    "flagged_nodes_on_path": [],
-                }
-            )
-            enriched_paths.append(base_dict)
+    for relay_hash, timestamps in relay_timestamps.items():
+        relay_profile = repo.get_node_profile(relay_hash)
+        if relay_profile is not None and relay_profile.is_supernode:
             continue
 
-        # 1. Compute time span & velocity
-        timestamps = [e.timestamp_ms for e in path.edges]
-        duration_ms = max(max(timestamps) - min(timestamps), 60_000)  # floor at 1 min
-        duration_min = duration_ms / 60_000.0
-        terminal_amount = path.edges[-1].amount_paise
-        velocity_paise_per_min = terminal_amount / duration_min
+        for edge_ts in sorted(set(timestamps)):
+            outgoing = repo.get_outgoing_edges(relay_hash, edge_ts, edge_ts + window_ms)
+            for out_edge in outgoing:
+                candidate_hash = out_edge.to_hash
+                if candidate_hash in path_nodes:
+                    continue
 
-        # 2. Check node profiles in repository for WATCHLIST / FLAGGED_MULE accounts
-        flagged_nodes: list[str] = []
-        if repo is not None:
-            unique_nodes = {e.from_hash for e in path.edges} | {e.to_hash for e in path.edges}
-            for acc in sorted(unique_nodes):
-                profile = repo.get_node_profile(acc)
-                if profile and profile.status in {"WATCHLIST", "FLAGGED_MULE"}:
-                    flagged_nodes.append(f"{acc}:{profile.status}")
+                cand_profile = repo.get_node_profile(candidate_hash)
+                if cand_profile is not None and cand_profile.is_supernode:
+                    continue
 
-        # 3. Compute normalized heat_score (0.0 to 1.0)
-        velocity_factor = min(velocity_paise_per_min / hot_velocity_paise_per_min, 1.0)
-        mule_bonus = 0.25 if flagged_nodes else 0.0
-        heat_score = round(min(0.6 * velocity_factor + 0.4 * path.confidence + mule_bonus, 1.0), 4)
+                rel = repo.get_relationship(relay_hash, candidate_hash)
+                tx_count = rel.tx_count if rel is not None else 1
+                if tx_count > 2:
+                    continue
 
-        is_hot = (
-            velocity_paise_per_min >= hot_velocity_paise_per_min
-            or bool(flagged_nodes)
-            or heat_score >= 0.75
+                lead_key = (relay_hash, candidate_hash, out_edge.utr_id)
+                if lead_key in seen_leads:
+                    continue
+                seen_leads.add(lead_key)
+
+                cold_score = round(_compute_cold_edge_score(rel), 4)
+                leads.append(
+                    {
+                        "middleman_hash": relay_hash,
+                        "sibling_hash": candidate_hash,
+                        "utr_id": out_edge.utr_id,
+                        "amount_paise": out_edge.amount_paise,
+                        "timestamp_ms": out_edge.timestamp_ms,
+                        "delta_ms": out_edge.timestamp_ms - edge_ts,
+                        "channel": out_edge.channel,
+                        "origin_bank_id": out_edge.origin_bank_id,
+                        "cold_edge_score": cold_score,
+                    }
+                )
+
+    leads.sort(
+        key=lambda item: (
+            -item["cold_edge_score"],
+            -item["amount_paise"],
+            item["delta_ms"],
+            item["utr_id"],
         )
+    )
+    return leads
 
-        base_dict.update(
-            {
-                "is_hot_branch": is_hot,
-                "heat_score": heat_score,
-                "velocity_paise_per_min": round(velocity_paise_per_min, 2),
-                "flagged_nodes_on_path": flagged_nodes,
-            }
+
+def compute_path_velocity(path_dict: dict[str, Any]) -> dict[str, Any]:
+    """Compute hop-to-hop fund movement velocity for a traced path."""
+    edges = path_dict.get("edges", [])
+    if not edges:
+        return {
+            "is_rapid_relay": False,
+            "velocity_paise_per_min": 0.0,
+            "span_minutes": 0.0,
+        }
+
+    timestamps = [int(e["timestamp_ms"]) for e in edges]
+    amounts = [int(e["amount_paise"]) for e in edges]
+    span_ms = max(timestamps) - min(timestamps)
+    span_minutes = max(span_ms / 60_000.0, 1.0)
+    velocity = round(sum(amounts) / span_minutes, 2)
+    return {
+        "is_rapid_relay": span_minutes <= 60.0,
+        "velocity_paise_per_min": velocity,
+        "span_minutes": round(span_minutes, 2),
+    }
+
+
+class UnmaskedBranchStore:
+    """Privacy-preserving Hot Bank Branch aggregator over authorized Break-Glass disclosures."""
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        lock: threading.RLock | None = None,
+    ) -> None:
+        self._conn = connection
+        self._lock = lock if lock is not None else threading.RLock()
+        with self._lock:
+            self._conn.executescript(UNMASKED_BRANCH_SCHEMA_SQL)
+
+    def clear(self) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM unmasked_provenance_cache")
+
+    def record_unmasked(
+        self,
+        *,
+        utr_id: str,
+        case_id: str,
+        origin_bank_id: str,
+        amount_paise: int,
+        provenance: dict[str, Any],
+        unmasked_at_ms: int | None = None,
+    ) -> None:
+        ts = unmasked_at_ms if unmasked_at_ms is not None else int(time.time() * 1000)
+        home_branch_code = str(provenance.get("home_branch_code", "UNKNOWN"))
+        branch_district = str(provenance.get("branch_district", "UNKNOWN"))
+        initiation_point_id = str(provenance.get("initiation_point_id", "UNKNOWN"))
+        initiation_district = str(provenance.get("initiation_district", "UNKNOWN"))
+        account_age_days = int(provenance.get("account_age_days", 0))
+
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO unmasked_provenance_cache (
+                        utr_id, case_id, origin_bank_id, home_branch_code,
+                        branch_district, initiation_point_id, initiation_district,
+                        account_age_days, amount_paise, unmasked_at_ms
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(utr_id) DO UPDATE SET
+                        case_id = excluded.case_id,
+                        origin_bank_id = excluded.origin_bank_id,
+                        home_branch_code = excluded.home_branch_code,
+                        branch_district = excluded.branch_district,
+                        initiation_point_id = excluded.initiation_point_id,
+                        initiation_district = excluded.initiation_district,
+                        account_age_days = excluded.account_age_days,
+                        amount_paise = excluded.amount_paise,
+                        unmasked_at_ms = excluded.unmasked_at_ms
+                    """,
+                    (
+                        utr_id,
+                        case_id,
+                        origin_bank_id,
+                        home_branch_code,
+                        branch_district,
+                        initiation_point_id,
+                        initiation_district,
+                        account_age_days,
+                        amount_paise,
+                        ts,
+                    ),
+                )
+
+    def compute_hot_branches(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    home_branch_code,
+                    origin_bank_id,
+                    branch_district,
+                    COUNT(*) AS flagged_utr_count,
+                    COUNT(DISTINCT case_id) AS distinct_case_count,
+                    SUM(amount_paise) AS total_flagged_paise,
+                    AVG(account_age_days) AS avg_account_age_days,
+                    SUM(
+                        CASE
+                            WHEN branch_district != 'UNKNOWN'
+                             AND initiation_district != 'UNKNOWN'
+                             AND branch_district != initiation_district
+                            THEN 1 ELSE 0
+                        END
+                    ) AS district_mismatch_count
+                FROM unmasked_provenance_cache
+                GROUP BY home_branch_code, origin_bank_id, branch_district
+                """
+            ).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            (
+                home_branch_code,
+                origin_bank_id,
+                branch_district,
+                flagged_utr_count,
+                distinct_case_count,
+                total_flagged_paise,
+                avg_age,
+                mismatch_count,
+            ) = row
+
+            flagged_utr_count = int(flagged_utr_count)
+            distinct_case_count = int(distinct_case_count)
+            total_flagged_paise = int(total_flagged_paise or 0)
+            avg_age_days = round(float(avg_age or 0.0), 2)
+            mismatch_count = int(mismatch_count or 0)
+            mismatch_rate = round(
+                mismatch_count / flagged_utr_count if flagged_utr_count > 0 else 0.0,
+                4,
+            )
+
+            count_score = min(flagged_utr_count / 5.0, 1.0) * 0.40
+            case_score = min(distinct_case_count / 2.0, 1.0) * 0.20
+            age_factor = max(0.0, min(1.0, (30.0 - avg_age_days) / 30.0)) * 0.25
+            geo_score = mismatch_rate * 0.15
+            risk_score = round(
+                min(1.0, count_score + case_score + age_factor + geo_score), 4
+            )
+
+            results.append(
+                {
+                    "home_branch_code": home_branch_code,
+                    "origin_bank_id": origin_bank_id,
+                    "branch_district": branch_district,
+                    "flagged_utr_count": flagged_utr_count,
+                    "distinct_case_count": distinct_case_count,
+                    "total_flagged_paise": total_flagged_paise,
+                    "avg_account_age_days": avg_age_days,
+                    "district_mismatch_count": mismatch_count,
+                    "district_mismatch_rate": mismatch_rate,
+                    "risk_score": risk_score,
+                }
+            )
+
+        results.sort(
+            key=lambda b: (
+                -b["risk_score"],
+                -b["flagged_utr_count"],
+                -b["total_flagged_paise"],
+                b["home_branch_code"],
+            )
         )
-        enriched_paths.append(base_dict)
-
-    return enriched_paths
-
-
-def enrich_investigation_result(
-    result: InvestigationResult,
-    repo: GraphRepository | None = None,
-    accomplice_k_threshold: int = 2,
-) -> dict[str, Any]:
-    """
-    Combines Member 2's `InvestigationResult` with Member 3's Hot Branch &
-    Sibling Accomplice (K) intelligence into the final API response dict.
-    """
-    payload = result.to_dict()
-    payload["paths"] = analyze_hot_branches(result, repo=repo)
-    payload["sibling_accomplices"] = detect_sibling_accomplices(
-        result, k_threshold=accomplice_k_threshold
-    )
-    return payload
-
-
-# =====================================================================
-# Quick Self-Test (Run `python analytics.py` to verify)
-# =====================================================================
-if __name__ == "__main__":
-    from graph_engine.models import ScoreBreakdown, ScoredEdge
-
-    # Build a mock InvestigationResult matching Member 2's exact dataclasses
-    edge_p1_a = ScoredEdge(
-        utr_id="UTR1",
-        from_hash="MULE_HUB_01",
-        to_hash="ACCOMPLICE_X",
-        amount_paise=4_000_000,
-        timestamp_ms=1_700_000_000_000,
-        channel="IMPS",
-        origin_bank_id="BANK_A",
-        provenance_locked=True,
-        hop_score=0.90,
-        score_breakdown=ScoreBreakdown(0.92, 0.90, 0.88),
-    )
-    edge_p1_b = ScoredEdge(
-        utr_id="UTR2",
-        from_hash="ACCOMPLICE_X",
-        to_hash="SUSPECT_999",
-        amount_paise=3_900_000,
-        timestamp_ms=1_700_000_120_000,  # 2 minutes later (very fast!)
-        channel="UPI",
-        origin_bank_id="BANK_B",
-        provenance_locked=True,
-        hop_score=0.94,
-        score_breakdown=ScoreBreakdown(0.96, 0.95, 0.91),
-    )
-    edge_p2_a = ScoredEdge(
-        utr_id="UTR3",
-        from_hash="MULE_HUB_02",
-        to_hash="ACCOMPLICE_X",
-        amount_paise=2_500_000,
-        timestamp_ms=1_700_000_180_000,
-        channel="NEFT",
-        origin_bank_id="BANK_C",
-        provenance_locked=True,
-        hop_score=0.85,
-        score_breakdown=ScoreBreakdown(0.85, 0.85, 0.85),
-    )
-
-    mock_result = InvestigationResult(
-        suspect_hash="SUSPECT_999",
-        anchor_time_ms=1_700_000_200_000,
-        anchor_amount_paise=3_900_000,
-        paths=[
-            ScoredPath("PATH_1", 0.92, ["RAPID_HOP"], [edge_p1_a, edge_p1_b]),
-            ScoredPath("PATH_2", 0.85, [], [edge_p2_a]),
-        ],
-    )
-
-    enriched = enrich_investigation_result(mock_result, accomplice_k_threshold=2)
-    print("Hot Branch Path 1:", enriched["paths"][0]["is_hot_branch"], "Heat:", enriched["paths"][0]["heat_score"])
-    print("Sibling Accomplices (K>=2):", enriched["sibling_accomplices"])
+        return results
