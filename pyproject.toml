@@ -1,13 +1,12 @@
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
-
 [project]
-name = "headwater-graph-engine"
+name = "headwater-aml"
 version = "0.1.0"
-description = "Headwater privacy-blind temporal interbank fraud graph engine"
+description = "Privacy-Preserving Financial Provenance and AML Graph Engine"
 requires-python = ">=3.11"
-
-[tool.pytest.ini_options]
-pythonpath = ["."]
-testpaths = ["tests"]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "pydantic>=2.7.0",
+    "cryptography>=42.0.0",
+    "httpx>=0.27.0",
+]
