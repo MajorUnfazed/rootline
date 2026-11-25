@@ -1,0 +1,11 @@
+.cache_data/
+.env
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+/build/
+*.egg-info/
+frontend/dist/
+*.tsbuildinfo

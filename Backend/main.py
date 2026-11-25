@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -41,7 +42,11 @@ from simulator.bank_store import BankStore
 from simulator.seeder import SeedManifest, seed_demo_database
 from simulator.switch import ClearingSwitch
 
-DEFAULT_DB_PATH = ROOT_DIR / ".cache_data" / "headwater_aml.db"
+DEFAULT_DB_PATH = (
+    Path(tempfile.gettempdir())
+    if os.getenv("VERCEL") == "1" and os.getenv("VERCEL_ENV") != "development"
+    else ROOT_DIR / ".cache_data"
+) / "headwater_aml.db"
 
 _DEMO_META_SCHEMA = """
 CREATE TABLE IF NOT EXISTS demo_metadata (

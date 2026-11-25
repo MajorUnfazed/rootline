@@ -280,11 +280,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Backend Offline Warning */}
         {!backendOnline && (
           <div className="bg-amber-50 border-b border-amber-200 px-6 py-2 text-xs text-amber-800 flex items-center justify-between">
-            <span>
-              Backend API at <code className="font-mono">http://127.0.0.1:8000</code>{" "}
-              is unreachable. Start FastAPI with{" "}
-              <code className="font-mono">uvicorn Backend.main:app --reload</code>.
-            </span>
+            <span>The workbench cannot reach the backend API.</span>
           </div>
         )}
 
