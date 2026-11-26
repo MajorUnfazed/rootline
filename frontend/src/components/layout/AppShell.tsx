@@ -48,7 +48,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
 
-  const pageTitle = ROUTE_TITLES[location.pathname] ?? "Headwater Enterprise";
+  const pageTitle = ROUTE_TITLES[location.pathname] ?? "Zescue Enterprise";
   const chainValid = auditStatus ? auditStatus.chain_valid : true;
 
   return (
@@ -61,9 +61,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => navigate("/")}
-                className="text-left text-[15px] font-bold tracking-[0.06em] text-white uppercase"
+                className="inline-flex items-center gap-2.5 text-left text-[15px] font-bold tracking-[0.06em] text-white uppercase"
               >
-                HEADWATER
+                <img
+                  src="/logo.jpg"
+                  alt="Zescue"
+                  className="h-7 w-7 rounded object-contain"
+                />
+                <span>ZESCUE</span>
               </button>
             </div>
             <nav className="px-3 space-y-1">
@@ -102,8 +107,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <aside className="relative z-10 w-[230px] bg-[#0F1422] text-slate-300 flex flex-col justify-between shadow-2xl">
             <div>
               <div className="px-5 pt-5 pb-4 flex items-center justify-between">
-                <span className="text-[15px] font-bold tracking-[0.06em] text-white uppercase">
-                  HEADWATER
+                <span className="inline-flex items-center gap-2.5 text-[15px] font-bold tracking-[0.06em] text-white uppercase">
+                  <img
+                    src="/logo.jpg"
+                    alt="Zescue"
+                    className="h-7 w-7 rounded object-contain"
+                  />
+                  <span>ZESCUE</span>
                 </span>
                 <button
                   type="button"
@@ -155,13 +165,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 type="button"
                 onClick={() => setDrawerOpen(true)}
                 className="inline-flex items-center gap-2.5 rounded-lg py-1 pr-2 hover:bg-slate-50 transition"
-                title="Open Headwater navigation menu"
+                title="Open Zescue navigation menu"
               >
                 <span className="h-7 w-7 rounded-md bg-[#5B4FE9] flex items-center justify-center text-white shadow-xs">
                   <PanelLeft className="h-4 w-4" />
                 </span>
                 <span className="text-[14px] font-bold tracking-[0.04em] text-[#0F172A] uppercase whitespace-nowrap">
-                  HEADWATER ENTERPRISE
+                  ZESCUE ENTERPRISE
                 </span>
               </button>
 
@@ -280,7 +290,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {/* Backend Offline Warning */}
         {!backendOnline && (
           <div className="bg-amber-50 border-b border-amber-200 px-6 py-2 text-xs text-amber-800 flex items-center justify-between">
-            <span>The workbench cannot reach the backend API.</span>
+            <span>
+              Backend API at <code className="font-mono">http://127.0.0.1:8000</code>{" "}
+              is unreachable. Start FastAPI with{" "}
+              <code className="font-mono">uvicorn Backend.main:app --reload</code>.
+            </span>
           </div>
         )}
 
