@@ -9,12 +9,14 @@ import {
   PanelLeft,
   X,
   RefreshCw,
+  Compass,
+  ArrowLeft,
 } from "lucide-react";
 import { useWorkbench } from "../../context/WorkbenchContext";
 import { AuditChainPill } from "../ui/Badges";
 
 const NAV_ITEMS = [
-  { to: "/", label: "Command Center", icon: LayoutGrid, exact: true },
+  { to: "/app", label: "Command Center", icon: LayoutGrid, exact: true },
   { to: "/cases", label: "Cases", icon: Briefcase, exact: false },
   { to: "/investigation", label: "Investigation", icon: GitBranch, exact: false },
   { to: "/approvals", label: "Approvals", icon: KeyRound, exact: false },
@@ -22,14 +24,20 @@ const NAV_ITEMS = [
 ];
 
 const ROUTE_TITLES: Record<string, string> = {
-  "/": "Command Center",
+  "/app": "Command Center",
   "/cases": "Cases",
   "/investigation": "Investigation Workspace",
   "/approvals": "Break-Glass Approvals",
   "/audit": "Audit & Access",
 };
 
-export function AppShell({ children }: { children: React.ReactNode }) {
+export function AppShell({
+  children,
+  topSlot,
+}: {
+  children: React.ReactNode;
+  topSlot?: React.ReactNode;
+}) {
   const location = useLocation();
   const navigate = useNavigate();
   const {
@@ -37,19 +45,38 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     switchMode,
     officerId,
     officerTier,
-    backendOnline,
+    backendStatus,
     isSwitchingMode,
+    refreshSystem,
     switchClearingMode,
     toasts,
     dismissToast,
+    tourStep,
+    startTour,
   } = useWorkbench();
 
   const isInvestigation = location.pathname.startsWith("/investigation");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
   const pageTitle = ROUTE_TITLES[location.pathname] ?? "Zescue Enterprise";
   const chainValid = auditStatus ? auditStatus.chain_valid : true;
+  const isLocalHost =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1");
+
+  async function handleRetryConnection() {
+    setRetrying(true);
+    await refreshSystem();
+    setRetrying(false);
+  }
+
+  function handleLaunchTour() {
+    startTour(1);
+    navigate("/investigation?case=CASE-2041&tour=1");
+  }
 
   return (
     <div className="min-h-screen flex bg-[#F8FAFC] text-[#0F172A]">
@@ -60,13 +87,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <div className="px-5 pt-6 pb-5">
               <button
                 type="button"
-                onClick={() => navigate("/")}
+                onClick={() => navigate("/app")}
                 className="inline-flex items-center gap-2.5 text-left text-[15px] font-bold tracking-[0.06em] text-white uppercase"
               >
                 <img
                   src="/logo.jpg"
                   alt="Zescue"
-                  className="h-7 w-7 rounded object-contain"
+                  className="h-7 w-7 rounded object-cover"
                 />
                 <span>ZESCUE</span>
               </button>
@@ -90,9 +117,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               ))}
             </nav>
           </div>
-          <div className="px-5 py-5 text-[11px] leading-relaxed text-slate-400 border-t border-white/5">
-            <div>v4.2 · Tenant: BANK_A</div>
-            <div>Region: India (on-prem)</div>
+          <div className="px-4 py-4 border-t border-white/5 space-y-3">
+            <button
+              type="button"
+              onClick={() => navigate("/")}
+              className="w-full inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-slate-400 hover:bg-white/5 hover:text-white transition-colors"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Product Overview
+            </button>
+            <div className="px-1 text-[11px] leading-relaxed text-slate-400">
+              <div>v4.2 · Tenant: BANK_A</div>
+              <div>Region: India (on-prem)</div>
+            </div>
           </div>
         </aside>
       )}
@@ -107,14 +144,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <aside className="relative z-10 w-[230px] bg-[#0F1422] text-slate-300 flex flex-col justify-between shadow-2xl">
             <div>
               <div className="px-5 pt-5 pb-4 flex items-center justify-between">
-                <span className="inline-flex items-center gap-2.5 text-[15px] font-bold tracking-[0.06em] text-white uppercase">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    navigate("/app");
+                  }}
+                  className="inline-flex items-center gap-2.5 text-[15px] font-bold tracking-[0.06em] text-white uppercase"
+                >
                   <img
                     src="/logo.jpg"
                     alt="Zescue"
-                    className="h-7 w-7 rounded object-contain"
+                    className="h-7 w-7 rounded object-cover"
                   />
                   <span>ZESCUE</span>
-                </span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setDrawerOpen(false)}
@@ -147,9 +191,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 })}
               </nav>
             </div>
-            <div className="px-5 py-5 text-[11px] leading-relaxed text-slate-400 border-t border-white/5">
-              <div>v4.2 · Tenant: BANK_A</div>
-              <div>Region: India (on-prem)</div>
+            <div className="px-4 py-4 border-t border-white/5 space-y-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  navigate("/");
+                }}
+                className="w-full inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-slate-400 hover:bg-white/5 hover:text-white transition-colors"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Product Overview
+              </button>
+              <div className="px-1 text-[11px] leading-relaxed text-slate-400">
+                <div>v4.2 · Tenant: BANK_A</div>
+                <div>Region: India (on-prem)</div>
+              </div>
             </div>
           </aside>
         </div>
@@ -189,6 +246,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     switchMode === "PROVENANCE"
                       ? "border-[#C7D2FE] bg-[#EEF2FF] text-[#4338CA] hover:bg-[#E0E7FF]"
                       : "border-[#FDE68A] bg-[#FEF3C7] text-[#B45309] hover:bg-[#FDE68A]/70"
+                  } ${
+                    tourStep === 2
+                      ? "ring-2 ring-[#5B4FE9] ring-offset-2"
+                      : ""
                   }`}
                 >
                   {isSwitchingMode && (
@@ -271,6 +332,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           {/* Right Header Pills */}
           <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleLaunchTour}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-semibold transition whitespace-nowrap ${
+                tourStep !== null
+                  ? "border-[#5B4FE9] bg-[#5B4FE9] text-white"
+                  : "border-[#C7D2FE] bg-[#EEF2FF] text-[#4338CA] hover:bg-[#E0E7FF]"
+              }`}
+              title="Walk through how Zescue works in 4 live steps"
+            >
+              <Compass className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">
+                {tourStep !== null ? `Tour ${tourStep}/4` : "Guided Tour"}
+              </span>
+            </button>
             {!isInvestigation && (
               <span className="hidden md:inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-[11.5px] font-medium text-slate-600">
                 BANK_A / BANK_B / BANK_C
@@ -287,14 +363,45 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </header>
 
-        {/* Backend Offline Warning */}
-        {!backendOnline && (
-          <div className="bg-amber-50 border-b border-amber-200 px-6 py-2 text-xs text-amber-800 flex items-center justify-between">
+        {/* Guided Demo Tour Slot */}
+        {topSlot}
+
+        {/* Cold-start Connecting Banner */}
+        {backendStatus === "connecting" && (
+          <div className="bg-[#EEF2FF] border-b border-[#C7D2FE] px-6 py-2 text-xs text-[#3730A3] flex items-center gap-2 no-print">
+            <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
             <span>
-              Backend API at <code className="font-mono">http://127.0.0.1:8000</code>{" "}
-              is unreachable. Start FastAPI with{" "}
-              <code className="font-mono">uvicorn Backend.main:app --reload</code>.
+              Warming up live 3-bank consortium ledger (BANK_A / BANK_B / BANK_C)…
             </span>
+          </div>
+        )}
+
+        {/* Backend Offline Warning (Production-safe) */}
+        {backendStatus === "offline" && (
+          <div className="bg-amber-50 border-b border-amber-200 px-6 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2 no-print">
+            <span>
+              Live consortium API is temporarily unreachable.{" "}
+              {isLocalHost && (
+                <>
+                  Start FastAPI locally with{" "}
+                  <code className="font-mono">
+                    uvicorn Backend.main:app --reload
+                  </code>
+                  .
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={() => void handleRetryConnection()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11.5px] font-semibold text-amber-900 hover:bg-amber-100/60 transition"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${retrying ? "animate-spin" : ""}`}
+              />
+              {retrying ? "Retrying…" : "Retry connection"}
+            </button>
           </div>
         )}
 

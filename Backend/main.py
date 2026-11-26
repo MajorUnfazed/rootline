@@ -388,7 +388,7 @@ def create_app(
             conn.close()
 
     application = FastAPI(
-        title="Headwater AML Provenance & Intelligence API",
+        title="Zescue AML Provenance & Intelligence API",
         description="Privacy-Preserving 3-Bank Provenance, Temporal Graph & Break-Glass Audit API",
         version="1.0.0",
         lifespan=lifespan,
@@ -416,7 +416,7 @@ def create_app(
         chain = st.audit_log.verify_chain()
         return {
             "status": "online",
-            "service": "Headwater Integrated AML Engine",
+            "service": "Zescue Integrated AML Engine",
             "switch_mode": st.switch.mode,
             "audit_chain_valid": chain["chain_valid"],
             "database_stats": {

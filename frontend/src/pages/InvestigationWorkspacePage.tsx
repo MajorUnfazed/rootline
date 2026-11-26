@@ -28,7 +28,8 @@ type EngineMode = "reverse" | "forward" | "bridge" | "campaign";
 
 export function InvestigationWorkspacePage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { hotBranches, unmaskedByUtr, switchMode, notify } = useWorkbench();
+  const { hotBranches, unmaskedByUtr, switchMode, notify, tourStep } =
+    useWorkbench();
 
   const [cases, setCases] = useState<WorkbenchCase[]>([]);
   const [activeCaseId, setActiveCaseId] = useState<string>(
@@ -352,7 +353,9 @@ export function InvestigationWorkspacePage() {
                     void runReverseTrace(c);
                   } else {
                     setActiveCaseId(c.case_id);
-                    setSearchParams({ case: c.case_id }, { replace: true });
+                    const nextParams = new URLSearchParams(searchParams);
+                    nextParams.set("case", c.case_id);
+                    setSearchParams(nextParams, { replace: true });
                   }
                 }}
                 className={`w-full text-left rounded-xl border p-3 transition-all ${
@@ -622,24 +625,40 @@ export function InvestigationWorkspacePage() {
 
         <HotBranchCard branches={hotBranches} />
 
-        <SiblingAccomplicesCard
-          siblings={displayState.siblings}
-          pivotedSibling={pivotedSibling}
-          onPivotTrace={(s) => void handlePivotSibling(s)}
-          onClearPivot={() => {
-            if (activeCase) void runReverseTrace(activeCase);
-          }}
-        />
+        <div
+          className={
+            tourStep === 1
+              ? "rounded-xl ring-2 ring-[#5B4FE9] ring-offset-2 transition-shadow"
+              : ""
+          }
+        >
+          <SiblingAccomplicesCard
+            siblings={displayState.siblings}
+            pivotedSibling={pivotedSibling}
+            onPivotTrace={(s) => void handlePivotSibling(s)}
+            onClearPivot={() => {
+              if (activeCase) void runReverseTrace(activeCase);
+            }}
+          />
+        </div>
 
-        <BreakGlassPanel
-          caseId={activeCase?.case_id ?? "CASE-2041"}
-          caseTitle={activeCase?.title ?? "Mule Ring BR042"}
-          selectedUtr={selectedUtr}
-          allPathUtrs={allPathUtrs}
-          onUnmasked={() => {
-            // Graph & HotBranchCard react automatically via WorkbenchContext
-          }}
-        />
+        <div
+          className={
+            tourStep === 3
+              ? "rounded-xl ring-2 ring-[#5B4FE9] ring-offset-2 transition-shadow"
+              : ""
+          }
+        >
+          <BreakGlassPanel
+            caseId={activeCase?.case_id ?? "CASE-2041"}
+            caseTitle={activeCase?.title ?? "Mule Ring BR042"}
+            selectedUtr={selectedUtr}
+            allPathUtrs={allPathUtrs}
+            onUnmasked={() => {
+              // Graph & HotBranchCard react automatically via WorkbenchContext
+            }}
+          />
+        </div>
 
         {/* Quick Hash Reference Footer */}
         {activeCase && (
