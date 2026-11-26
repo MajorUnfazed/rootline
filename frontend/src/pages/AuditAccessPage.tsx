@@ -86,7 +86,7 @@ export function AuditAccessPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `headwater-fiu-ind-str-${new Date()
+      a.download = `zescue-fiu-ind-str-${new Date()
         .toISOString()
         .slice(0, 10)}.json`;
       a.click();
