@@ -87,8 +87,9 @@ export function AppShell({
             <div className="px-5 pt-6 pb-5">
               <button
                 type="button"
-                onClick={() => navigate("/app")}
-                className="inline-flex items-center gap-2.5 text-left text-[15px] font-bold tracking-[0.06em] text-white uppercase"
+                onClick={() => navigate("/")}
+                className="inline-flex items-center gap-2.5 text-left text-[15px] font-bold tracking-[0.06em] text-white uppercase cursor-pointer"
+                title="Back to Zescue homepage"
               >
                 <img
                   src="/logo.jpg"
@@ -148,9 +149,10 @@ export function AppShell({
                   type="button"
                   onClick={() => {
                     setDrawerOpen(false);
-                    navigate("/app");
+                    navigate("/");
                   }}
-                  className="inline-flex items-center gap-2.5 text-[15px] font-bold tracking-[0.06em] text-white uppercase"
+                  className="inline-flex items-center gap-2.5 text-[15px] font-bold tracking-[0.06em] text-white uppercase cursor-pointer"
+                  title="Back to Zescue homepage"
                 >
                   <img
                     src="/logo.jpg"
